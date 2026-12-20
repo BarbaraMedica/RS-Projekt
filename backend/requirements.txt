@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+httpx
+asyncpg
+aio-pika
+boto3
+python-dotenv
+python-multipart

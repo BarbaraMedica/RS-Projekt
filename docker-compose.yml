@@ -1,0 +1,40 @@
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: cestapatrol-postgres
+    environment:
+      POSTGRES_USER: cestapatrol
+      POSTGRES_PASSWORD: cestapatrol123
+      POSTGRES_DB: cestapatrol
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: cestapatrol-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: cestapatrol
+      RABBITMQ_DEFAULT_PASS: cestapatrol123
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+
+  minio:
+    image: minio/minio
+    container_name: cestapatrol-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: cestapatrol
+      MINIO_ROOT_PASSWORD: cestapatrol123
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+
+volumes:
+  postgres_data:
+  minio_data:
