@@ -1,10 +1,14 @@
 
 import os
+import json
+import asyncio
+
 from uuid import UUID
 from contextlib import asynccontextmanager
 
 import aio_pika
 import asyncpg
+
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field
@@ -13,11 +17,110 @@ load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 RABBITMQ_URL = os.getenv("RABBITMQ_URL")
+
 QUEUE_NAME = "report_queue"
 
 
+# ==========================================
+# OUTBOX PUBLISHER
+# ==========================================
+
+async def outbox_publisher(app: FastAPI):
+    while True:
+        connection = None
+
+        try:
+            # Povezivanje s RabbitMQ-om
+            connection = await aio_pika.connect_robust(
+                RABBITMQ_URL
+            )
+
+            channel = await connection.channel(
+                publisher_confirms=True
+            )
+
+            # Osiguravanje postojanja trajnog reda
+            await channel.declare_queue(
+                QUEUE_NAME,
+                durable=True
+            )
+
+            print("Outbox Publisher povezan s RabbitMQ-om.")
+
+            while True:
+
+                # Dohvaćanje događaja koji još nisu poslani
+                async with app.state.db.acquire() as db:
+                    events = await db.fetch("""
+                        SELECT id, event_payload
+                        FROM report_outbox
+                        WHERE published_at IS NULL
+                        ORDER BY id
+                        LIMIT 50
+                    """)
+
+                # Ako nema događaja, čekamo dvije sekunde
+                if not events:
+                    await asyncio.sleep(2)
+                    continue
+
+                for event in events:
+
+                    payload = event["event_payload"]
+
+                    # PostgreSQL JSONB može vratiti tekst ili objekt
+                    if isinstance(payload, str):
+                        payload = json.loads(payload)
+
+                    message = aio_pika.Message(
+                        body=json.dumps(payload).encode("utf-8"),
+                        content_type="application/json",
+                        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                        message_id=str(event["id"])
+                    )
+
+                    # Slanje poruke i čekanje potvrde RabbitMQ-a
+                    await channel.default_exchange.publish(
+                        message,
+                        routing_key=QUEUE_NAME,
+                        mandatory=True
+                    )
+
+                    # Označavanje događaja kao poslanog
+                    async with app.state.db.acquire() as db:
+                        await db.execute("""
+                            UPDATE report_outbox
+                            SET published_at = CURRENT_TIMESTAMP
+                            WHERE id = $1
+                              AND published_at IS NULL
+                        """, event["id"])
+
+                    print(
+                        f"Događaj {event['id']} uspješno poslan u RabbitMQ."
+                    )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as error:
+            print(f"Outbox Publisher greška: {error}")
+            print("Ponovni pokušaj povezivanja za 5 sekundi.")
+
+        finally:
+            if connection is not None and not connection.is_closed:
+                await connection.close()
+
+        # Ponovni pokušaj ako veza nije uspjela
+        await asyncio.sleep(5)
+
+
+# ==========================================
+# LIFESPAN
+# ==========================================
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+
     # Povezivanje s PostgreSQL bazom
     app.state.db = await asyncpg.create_pool(DATABASE_URL)
 
@@ -80,29 +183,28 @@ async def lifespan(app: FastAPI):
             )
         """)
 
-    # Povezivanje s RabbitMQ-om
-    app.state.rabbitmq_connection = await aio_pika.connect_robust(
-        RABBITMQ_URL
-    )
-
-    app.state.rabbitmq_channel = (
-        await app.state.rabbitmq_connection.channel()
-    )
-
-    # Kreiranje trajnog reda poruka
-    app.state.report_queue = (
-        await app.state.rabbitmq_channel.declare_queue(
-            QUEUE_NAME,
-            durable=True
-        )
+    # Pokretanje publishera u pozadini
+    app.state.publisher_task = asyncio.create_task(
+        outbox_publisher(app)
     )
 
     yield
 
-    # Zatvaranje veza
-    await app.state.rabbitmq_connection.close()
+    # Zaustavljanje publishera
+    app.state.publisher_task.cancel()
+
+    try:
+        await app.state.publisher_task
+    except asyncio.CancelledError:
+        pass
+
+    # Zatvaranje PostgreSQL veze
     await app.state.db.close()
 
+
+# ==========================================
+# FASTAPI APLIKACIJA
+# ==========================================
 
 app = FastAPI(
     title="CestaPatrol - Report Service",
@@ -112,6 +214,10 @@ app = FastAPI(
 )
 
 
+# ==========================================
+# MODEL PRIJAVE
+# ==========================================
+
 class ReportCreate(BaseModel):
     request_id: UUID
     description: str = Field(min_length=5)
@@ -120,9 +226,15 @@ class ReportCreate(BaseModel):
     image_url: str | None = None
 
 
+# ==========================================
+# RUTE
+# ==========================================
+
 @app.get("/")
 async def home():
-    return {"message": "CestaPatrol Report Service radi."}
+    return {
+        "message": "CestaPatrol Report Service radi."
+    }
 
 
 @app.post("/reports", status_code=201)
@@ -132,7 +244,7 @@ async def create_report(report: ReportCreate, response: Response):
 
         async with connection.transaction():
 
-            # Pokušaj spremanja nove prijave
+            # Spremanje nove prijave
             row = await connection.fetchrow(
                 """
                 INSERT INTO reports (
@@ -153,7 +265,7 @@ async def create_report(report: ReportCreate, response: Response):
                 report.image_url
             )
 
-            # Ako prijava već postoji, vraća se postojeća
+            # Provjera postoji li prijava već u bazi
             if row is None:
 
                 row = await connection.fetchrow(
@@ -168,7 +280,8 @@ async def create_report(report: ReportCreate, response: Response):
                 response.status_code = 200
 
             else:
-                # Podaci događaja koji će se kasnije poslati u RabbitMQ
+
+                # Podaci događaja za RabbitMQ
                 event_payload = {
                     "event": "report_created",
                     "report_id": row["id"],
@@ -179,7 +292,7 @@ async def create_report(report: ReportCreate, response: Response):
                     "image_url": row["image_url"]
                 }
 
-                # Spremanje događaja u outbox tablicu
+                # Spremanje događaja u outbox
                 await connection.execute(
                     """
                     INSERT INTO report_outbox (
@@ -189,7 +302,7 @@ async def create_report(report: ReportCreate, response: Response):
                     VALUES ($1, $2::jsonb)
                     """,
                     row["id"],
-                    __import__("json").dumps(event_payload)
+                    json.dumps(event_payload)
                 )
 
     return dict(row)
