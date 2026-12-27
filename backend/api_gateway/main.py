@@ -1,9 +1,16 @@
-
+import os
 import httpx
+
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-REPORT_SERVICE_URL = "http://127.0.0.1:8001"
+load_dotenv()
+
+REPORT_SERVICE_URL = os.getenv(
+    "REPORT_SERVICE_URL",
+    "http://127.0.0.1:8001"
+)
 
 app = FastAPI(
     title="CestaPatrol - API Gateway",
