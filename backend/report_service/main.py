@@ -27,6 +27,37 @@ async def lifespan(app: FastAPI):
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        await connection.execute("""
+            ALTER TABLE reports
+            ADD COLUMN IF NOT EXISTS request_id UUID
+        """)
+
+        await connection.execute("""
+            UPDATE reports
+            SET request_id = gen_random_uuid()
+            WHERE request_id IS NULL
+        """)
+
+        await connection.execute("""
+            ALTER TABLE reports
+            ALTER COLUMN request_id SET NOT NULL
+        """)
+
+        await connection.execute("""
+            DO $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1
+                    FROM pg_constraint
+                    WHERE conname = 'reports_request_id_unique'
+                ) THEN
+                    ALTER TABLE reports
+                    ADD CONSTRAINT reports_request_id_unique
+                    UNIQUE (request_id);
+                END IF;
+            END
+            $$
+        """)
 
     yield
     await app.state.db.close()
