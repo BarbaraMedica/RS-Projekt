@@ -82,12 +82,19 @@ async def home():
     return {"message": "CestaPatrol Report Service radi."}
 
 @app.post("/reports", status_code=201)
-async def create_report(report: ReportCreate):
+async def create_report(report: ReportCreate, response: Response):
     async with app.state.db.acquire() as connection:
         row = await connection.fetchrow(
             """
-            INSERT INTO reports (request_id, description, latitude, longitude, image_url)
+            INSERT INTO reports (
+                request_id,
+                description,
+                latitude,
+                longitude,
+                image_url
+            )
             VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (request_id) DO NOTHING
             RETURNING *
             """,
             report.request_id,
@@ -96,6 +103,18 @@ async def create_report(report: ReportCreate):
             report.longitude,
             report.image_url
         )
+
+        if row is None:
+            row = await connection.fetchrow(
+                """
+                SELECT *
+                FROM reports
+                WHERE request_id = $1
+                """,
+                report.request_id
+            )
+
+            response.status_code = 200
 
     return dict(row)
 
